@@ -3,6 +3,7 @@ import "server-only";
 import { unstable_cache } from "next/cache";
 
 import type { DbClient } from "@/lib/db/client";
+import { withDbRetry } from "@/lib/db/retry";
 import { readLocalStore, resetLocalStore, writeLocalStore } from "@/lib/db/local-store";
 import {
   applyRelationalFredRefresh,
@@ -45,6 +46,19 @@ export const REPORT_HISTORY_YEARS = 10;
 const unfavorableWhenRising = new Set(["UNRATE", "U6RATE", "ICSA", "JTSLDR"]);
 const informationalSeries = new Set(["CES0500000003", "USPBS", "USINFO", "ANTHROPIC_ECONOMIC_INDEX"]);
 const headlineSeriesIds = new Set(INDICATOR_CATALOG.map((indicator) => indicator.id));
+// Page data is cached for an hour so traffic does not turn into database
+// reads. The FRED and Research Monitor crons run once a day, so an hour of
+// lag is invisible to readers and keeps Neon network transfer small.
+const PAGE_DATA_REVALIDATE_SECONDS = 60 * 60;
+
+// Caches a page-data loader for an hour and retries dropped Neon connections.
+// When a background refresh still fails, Next keeps serving the last good copy.
+function cachedPageData<Args extends unknown[], Result>(key: string, load: (...args: Args) => Promise<Result>) {
+  return unstable_cache((...args: Args) => withDbRetry(() => load(...args)), [key], {
+    revalidate: PAGE_DATA_REVALIDATE_SECONDS
+  });
+}
+
 // Inputs the composites are computed from.
 const COMPOSITE_INPUT_SERIES = [...new Set(COMPOSITE_DEFINITIONS.flatMap((definition) => definition.inputSeries))];
 
@@ -229,6 +243,12 @@ export async function seedLocalData() {
 
 export async function getIndicatorDetail(seriesId: string, db?: DbClient): Promise<IndicatorDetailResponse | null> {
   void db;
+  return getCachedIndicatorDetail(seriesId);
+}
+
+const getCachedIndicatorDetail = cachedPageData("labor-indicator-detail", loadIndicatorDetail);
+
+async function loadIndicatorDetail(seriesId: string): Promise<IndicatorDetailResponse | null> {
   const catalog = getCatalogIndicator(seriesId);
 
   if (!catalog) {
@@ -255,19 +275,12 @@ export async function getIndicatorDetail(seriesId: string, db?: DbClient): Promi
   };
 }
 
-// Page data is cached for an hour so traffic does not turn into database
-// reads. The FRED and Research Monitor crons run once a day, so an hour of
-// lag is invisible to readers and keeps Neon network transfer small.
-const PAGE_DATA_REVALIDATE_SECONDS = 60 * 60;
-
 export async function getDashboardData(db?: DbClient): Promise<LaborDashboardData> {
   void db;
   return getCachedDashboardData();
 }
 
-const getCachedDashboardData = unstable_cache(() => loadDashboardData(), ["labor-dashboard-data"], {
-  revalidate: PAGE_DATA_REVALIDATE_SECONDS
-});
+const getCachedDashboardData = cachedPageData("labor-dashboard-data", loadDashboardData);
 
 async function loadDashboardData(): Promise<LaborDashboardData> {
   const useRelational = await hasRelationalSeries();
@@ -333,9 +346,7 @@ export async function getCompositeSummaries() {
   return getCachedCompositeSummaries();
 }
 
-const getCachedCompositeSummaries = unstable_cache(() => loadCompositeSummaries(), ["labor-composite-summaries"], {
-  revalidate: PAGE_DATA_REVALIDATE_SECONDS
-});
+const getCachedCompositeSummaries = cachedPageData("labor-composite-summaries", loadCompositeSummaries);
 
 async function loadCompositeSummaries() {
   const observations = await readCompositeObservations();
@@ -359,6 +370,12 @@ async function loadCompositeSummaries() {
 }
 
 export async function getCompositeDetail(id: string) {
+  return getCachedCompositeDetail(id);
+}
+
+const getCachedCompositeDetail = cachedPageData("labor-composite-detail", loadCompositeDetail);
+
+async function loadCompositeDetail(id: string) {
   const definition = COMPOSITE_DEFINITIONS.find((item) => item.id === id);
   if (!definition) return null;
   const observations = (await readCompositeObservations())
@@ -562,7 +579,7 @@ export async function createBriefing(input: BriefingInput, content: string, mode
 
 export async function listBriefings() {
   if (isRelationalStoreConfigured()) {
-    return listRelationalBriefings();
+    return withDbRetry(() => listRelationalBriefings());
   }
 
   const store = await readLocalStore();
@@ -571,7 +588,7 @@ export async function listBriefings() {
 
 export async function getBriefing(id: number) {
   if (isRelationalStoreConfigured()) {
-    return getRelationalBriefing(id);
+    return withDbRetry(() => getRelationalBriefing(id));
   }
 
   const store = await readLocalStore();
@@ -579,6 +596,12 @@ export async function getBriefing(id: number) {
 }
 
 export async function getSourcesData(): Promise<SourcesPageData> {
+  return getCachedSourcesData();
+}
+
+const getCachedSourcesData = cachedPageData("labor-sources-data", loadSourcesData);
+
+async function loadSourcesData(): Promise<SourcesPageData> {
   const useRelational = await hasRelationalSeries();
   const store = useRelational ? null : await readLocalStore();
   const seriesRows = headlineSeriesOnly(useRelational ? await readRelationalSeries() : store?.series ?? []);

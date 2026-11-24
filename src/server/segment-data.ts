@@ -1,6 +1,9 @@
 import "server-only";
 
+import { unstable_cache } from "next/cache";
+
 import { readRelationalObservations, hasRelationalSeries } from "@/lib/db/relational-store";
+import { withDbRetry } from "@/lib/db/retry";
 import { createFredClient } from "@/lib/fred/client";
 import {
   getSegmentsForDimension,
@@ -180,7 +183,19 @@ export async function getMetricSegmentBreakdownData(input: {
   };
 }
 
+// Indicator pages read dozens of breakdown series, so cache them for an hour
+// and retry dropped Neon connections, like the rest of the page data.
 export async function getMetricSegmentBreakdownsData(input: { seriesId: string; state?: string }): Promise<MetricSegmentBreakdownData[]> {
+  return getCachedMetricSegmentBreakdowns(input.seriesId, input.state ?? null);
+}
+
+const getCachedMetricSegmentBreakdowns = unstable_cache(
+  (seriesId: string, state: string | null) => withDbRetry(() => loadMetricSegmentBreakdowns({ seriesId, state: state ?? undefined })),
+  ["labor-metric-segment-breakdowns"],
+  { revalidate: 60 * 60 }
+);
+
+async function loadMetricSegmentBreakdowns(input: { seriesId: string; state?: string }): Promise<MetricSegmentBreakdownData[]> {
   const availableDimensions = getSupportedBreakdownDimensionsForMetric(input.seriesId);
 
   return Promise.all(
