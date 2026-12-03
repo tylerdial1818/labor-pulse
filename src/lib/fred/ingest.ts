@@ -13,6 +13,23 @@ import type { FredRefreshSummary, RefreshAttemptSummary, RefreshStatus } from "@
 // the beginning of the displayed period.
 const HISTORY_YEARS = 11;
 
+// FRED allows 120 requests a minute per API key. The refresh pulls about 275
+// series back to back, which went over that limit and lost a few state series
+// each night: the old retries gave up after 3.5 seconds, well inside the
+// one-minute window. Pace requests to about 100 a minute, and when FRED still
+// says 429, wait long enough (5, 10, then 20 seconds) for the window to pass.
+// Worst case, pacing alone takes 274 x 0.6 s, about 165 s, inside the cron's
+// 300 s limit.
+const FRED_MIN_REQUEST_INTERVAL_MS = 600;
+const FRED_RETRY_BASE_DELAY_MS = 5_000;
+
+export function createRefreshFredClient(): FredClient {
+  return createFredClient({
+    minRequestIntervalMs: FRED_MIN_REQUEST_INTERVAL_MS,
+    retryBaseDelayMs: FRED_RETRY_BASE_DELAY_MS
+  });
+}
+
 function observationStartDate(): string {
   const start = new Date();
   start.setUTCFullYear(start.getUTCFullYear() - HISTORY_YEARS);
@@ -40,11 +57,11 @@ export async function refreshFredIndicators(
 ): Promise<FredRefreshSummary> {
   void input.db;
   const startedAt = new Date().toISOString();
-  const fred = input.fred ?? createFredClient();
+  const fred = input.fred ?? createRefreshFredClient();
   const observationStart = observationStartDate();
 
-  // Fetch series sequentially to stay within FRED's burst rate limit (the
-  // client retries transient 429/5xx with backoff).
+  // Fetch series one at a time. The client paces requests and retries
+  // transient 429/5xx with backoff.
   const results: Array<FredRefreshResult & { observationsFetched: number }> = [];
 
   const uniqueRefreshSeries = selectRefreshSeries(input.scope ?? "all");
