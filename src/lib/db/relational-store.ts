@@ -68,7 +68,12 @@ export async function ensureRelationalSchema() {
       for (const statement of LABOR_PULSE_SCHEMA_STATEMENTS) {
         await sql.query(statement);
       }
-    })();
+    })().catch((error: unknown) => {
+      // Forget a failed attempt so one dropped connection does not break
+      // every later request on this warm instance.
+      schemaReady = null;
+      throw error;
+    });
   }
 
   await schemaReady;
@@ -147,7 +152,10 @@ export async function seedRelationalCatalog() {
     return;
   }
 
-  catalogSeedReady = seedRelationalCatalogInner();
+  catalogSeedReady = seedRelationalCatalogInner().catch((error: unknown) => {
+    catalogSeedReady = null;
+    throw error;
+  });
   await catalogSeedReady;
 }
 
